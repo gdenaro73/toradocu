@@ -168,8 +168,18 @@ public class EvoSuiteEvaluator_Template {
 				// but it can be Throwable for postconditions(test1) if the method under
 				// evaluation is throwing exceptions,
 				// meaning that the postcondition cannot be evaluated
+			} catch (NullPointerException | ClassCastException e) {
+				/* 
+				* An NPE or ClassCastException INSIDE condition() indicates an uninitialized 
+				* or null reference in evaluator code during search (e.g. dereferencing null args).
+				* This is an internal search artifact, NOT a verified specification violation.
+				*/
+				return BIG_DISTANCE;
 			} catch (Throwable e) {
-				/* if the evaluation of condition() throws any exception then 
+				 /* 
+				 * Any other exception thrown during evaluation (e.g. state mutation side-effects)
+				 * preserves the original design assumption.
+				 * if the evaluation of condition() throws any exception then 
 				 * we still assume the same result as in cases when condition is not true.
 				 * This is used for:
 				 * 	- preconditions that shall be excluded as they trigger other oracles, and
@@ -232,14 +242,29 @@ public class EvoSuiteEvaluator_Template {
 	private abstract class NegExceptionDistanceCalculator extends ExceptionDistanceCalculator {
 		public double calculate() {
 			String currentExcpCanonicalName = currentExceptionCanonicalName();
-			double d = zeroDistanceException(___INTERNAL__retVal_)//___INTERNAL__retVal_ != null && currentExcpCanonicalName.equals(exceptionCanonicalName())
-					? SMALL_DISTANCE : isEvosuiteException(currentExcpCanonicalName) ? BIG_DISTANCE : 0;
+			
+			// 1. Standard return or unexpected exception raised -> Violated specification -> Distance = 0.0 (Failure objective reached)
+			double d = 0d;
+		        
+			// 2. Expected exception raised -> Specification satisfied -> Distance = 1.0 (Failure objective NOT reached)
+			if (zeroDistanceException(___INTERNAL__retVal_)) {
+				d = SMALL_DISTANCE;
+			}
+		        
+			// 3. JVM Error (e.g. OutOfMemoryError) or EvoSuite internal exception -> Distance = BIG_DISTANCE
+			if (isJvmOrEvosuiteError(___INTERNAL__retVal_, currentExcpCanonicalName)) {
+				return BIG_DISTANCE;
+			}
+		        
 			// logOnEvosuiteConsole(this.getClass().getName() + ": " + " then distacnce is "
 			// + d);
 			return d;
 		}
-
-		private boolean isEvosuiteException(String canonicalName) {
+		
+		private boolean isJvmOrEvosuiteError(Object candidate, String canonicalName) {
+			if (candidate instanceof java.lang.Error) {
+				return true;
+			}
 			return canonicalName != null && (canonicalName.startsWith("shaded.org.evosuite.runtime.")
 					|| canonicalName.startsWith("org.evosuite.runtime."));
 		}

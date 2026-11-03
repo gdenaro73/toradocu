@@ -345,16 +345,16 @@ public class EvaluatorModifierVisitor extends ModifierVisitor<Object> {
 		for (DocumentedParameter parameter : method.getParameters()) {
 			String type;
 			if (genericParamTypes != null && index < genericParamTypes.length) {
-				type = formatType(genericParamTypes[index], false);
+				type = formatTypeForCasting(genericParamTypes[index]);
 			} else {
-				type = formatType(parameter.getType(), false);
+				type = formatTypeForCasting(parameter.getType());
 			}
 			condition = condition.replaceAll("args\\[" + index + "\\](?!\\d)", "((" + type + ") args[" + index + "])");
 			index++;
 		}
 
 		// Casting of result object in condition.
-		String returnType = formatType(method.getReturnType().getType(), false);
+		String returnType = formatTypeForCasting(method.getReturnType().getType());
 		if (!returnType.equals("void")) {
 			condition = condition.replace(Configuration.RETURN_VALUE,
 					"((" + returnType + ")" + Configuration.RETURN_VALUE + ")");
@@ -442,5 +442,20 @@ public class EvaluatorModifierVisitor extends ModifierVisitor<Object> {
 		} else {
 			return type.getTypeName().replace('$', '.');
 		}
+	}
+	
+	private static String formatTypeForCasting(Type type) {
+	    String typeName = formatType(type, false);
+	    switch (typeName) {
+	        case "boolean": return "java.lang.Boolean";
+	        case "int":     return "java.lang.Integer";
+	        case "double":  return "java.lang.Double";
+	        case "long":    return "java.lang.Long";
+	        case "float":   return "java.lang.Float";
+	        case "short":   return "java.lang.Short";
+	        case "byte":    return "java.lang.Byte";
+	        case "char":    return "java.lang.Character";
+	        default:        return typeName;
+	    }
 	}
 }
