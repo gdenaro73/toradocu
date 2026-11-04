@@ -162,13 +162,32 @@ public class EvoSuiteEvaluator_Template {
 	private abstract class NegConditionDistanceCalculator extends ConditionDistanceCalculator {
 		public double calculate() {
 			try {
-				return ___INTERNAL__retVal_ instanceof Throwable ? 0
-						: !condition() ? 0 : isNaN(cdistance()) ? MED_DISTANCE : SMALL_DISTANCE + abs(cdistance());
+				double d = 0.0;
+				if(___INTERNAL__retVal_ instanceof Throwable) {
+					String currentExceptionCanonicalName = currentExceptionCanonicalName();
+					if(isJvmOrEvosuiteError(___INTERNAL__retVal_, currentExceptionCanonicalName)) {
+						d = BIG_DISTANCE;
+						logOnEvosuiteConsole("NegConditionDistanceCalculator: encountered internal error while expecting return value: " + currentExceptionCanonicalName);
+					} else {
+						d = 0.0;
+						logOnEvosuiteConsole("NegConditionDistanceCalculator: encountered unexpected exception while expecting return value: " + currentExceptionCanonicalName);
+					}
+				} else if (!condition()) {
+					d = 0.0;
+					logOnEvosuiteConsole("NegConditionDistanceCalculator: violated postcondition!");
+				} else if (isNaN(cdistance())) {
+					d = MED_DISTANCE;
+					logOnEvosuiteConsole("NegConditionDistanceCalculator: NaN returned for cdistance!");
+				} else {
+					d = SMALL_DISTANCE + abs(cdistance());
+				}
+				return d;
 				// ___INTERNAL__retVal_ is always null for preconditions (test0),
 				// but it can be Throwable for postconditions(test1) if the method under
 				// evaluation is throwing exceptions,
 				// meaning that the postcondition cannot be evaluated
 			} catch (NullPointerException | ClassCastException e) {
+				logOnEvosuiteConsole("NPE NegConditionDistanceCalculator");
 				/* 
 				* An NPE or ClassCastException INSIDE condition() indicates an uninitialized 
 				* or null reference in evaluator code during search (e.g. dereferencing null args).
@@ -177,22 +196,44 @@ public class EvoSuiteEvaluator_Template {
 				return BIG_DISTANCE;
 			} catch (Throwable e) {
 				 /* 
-				 * Any other exception thrown during evaluation (e.g. state mutation side-effects)
-				 * preserves the original design assumption.
-				 * if the evaluation of condition() throws any exception then 
-				 * we still assume the same result as in cases when condition is not true.
-				 * This is used for:
-				 * 	- preconditions that shall be excluded as they trigger other oracles, and
-				 *    then if condition() throws exception we are in a case that we shall 
-				 *    consider because the other oracle is not triggered
-				 *    --> NegPostConditionDistanceCalculator.calculate() is satisfied (return 0)
-				 *  - postconditions that may fail (to spot failures), and then
-				 *    if condition() throws exception we are in a case that we shall 
-				 *    consider because the postcondition is not respected
-				 *    --> NegPostConditionDistanceCalculator.calculate() is satisfied (return 0)
+				 * Any other exception thrown during evaluation is still problematic since the objective 
+				 * is to identify if the invoked method raises an unexpected exception, not if the oracle 
+				 * part raises it.
 				 */
-				return 0d; 
+				logOnEvosuiteConsole("Exception in NegConditionDistanceCalculator");
+				return BIG_DISTANCE; 
 			}
+		}
+		
+		String currentExceptionCanonicalName() {
+			if (___INTERNAL__retVal_ == null) {
+				return null;
+			}
+			Class<?> classOfretVal_ = ___INTERNAL__retVal_.getClass();
+			try {
+				// Unbox classes that EvoSuite mocked, if any
+				Class<?> class_OverrideMock = loadClassAtRuntime("org.evosuite.runtime.mock.OverrideMock");
+				while (class_OverrideMock.isAssignableFrom(classOfretVal_)
+						&& (classOfretVal_.getCanonicalName().startsWith("shaded.org.evosuite.runtime.mock.")
+								|| classOfretVal_.getCanonicalName().startsWith("org.evosuite.runtime.mock."))) {
+					classOfretVal_ = classOfretVal_.getSuperclass();
+				}
+			} catch (ClassNotFoundException e) {
+				logOnEvosuiteConsole(this.getClass().getName()
+						+ ": failed to dynamically load class org.evosuite.runtime.mock.OverrideMock: " + e);
+			}
+			// logOnEvosuiteConsole(this.getClass().getName() + ": " + " canonicalName is "
+			// + classOfretVal_.getCanonicalName() + ", orginally was " +
+			// ___INTERNAL__retVal_.getClass().getCanonicalName());
+			return classOfretVal_.getCanonicalName();
+		}
+		
+		private boolean isJvmOrEvosuiteError(Object candidate, String canonicalName) {
+			if (candidate instanceof java.lang.Error || candidate instanceof java.lang.ClassCastException) {
+				return true;
+			}
+			return canonicalName != null && (canonicalName.startsWith("shaded.org.evosuite.runtime.")
+					|| canonicalName.startsWith("org.evosuite.runtime."));
 		}
 	}
 
