@@ -25,6 +25,7 @@ import com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSol
 import com.github.javaparser.symbolsolver.resolution.typesolvers.JarTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver;
+import com.github.javaparser.utils.Log;
 
 import edu.stanford.nlp.semgraph.SemanticGraph;
 
@@ -236,7 +237,7 @@ public class TestGenerator {
 
 		// Create output directory where evaluators are saved.
 		final Path evaluatorsDir = Paths.get(configuration.getEvaluatorsOutputDir()).resolve(EVALUATORS_FOLDER);
-		final boolean evaluatorsDirCreationSucceeded = createOutputDir(evaluatorsDir.toString(), true);
+		final boolean evaluatorsDirCreationSucceeded = createOutputDir(evaluatorsDir.toString(), false);
 		if (!evaluatorsDirCreationSucceeded) {
 			log.error("Test generation failed, cannot create dir:" + evaluatorsDir);
 			return;
@@ -330,15 +331,21 @@ public class TestGenerator {
 				}
 				EvaluatorGroup evaluators = evaluatorGroups.get(evaluatorGroups.size() - 1);
 
+				// Retrieve deterministic tag based on JSON structure (e.g. "2_P_1")
+				String specTag = org.toradocu.translator.llm.CommentTranslatorLLM.getSpecTag(method, spec);
+				if (specTag == null) {
+					specTag = String.valueOf(evaluatorNumber + 1); // Fallback if unmapped
+				}
+
 				// ...an evaluator to search for a test case that satisfies the given
 				// postcondition
-				final String evaluatorBaseName = "EvoSuiteEvaluator_" + (evaluatorNumber + 1);
+				final String evaluatorBaseName = "EvoSuiteEvaluator_" + specTag;
 				final String evaluatorBaseQualifiedName = (packageName.isEmpty() ? "" : packageName + ".")
 						+ evaluatorBaseName;
 				String evaluatorName = evaluatorBaseName + (unmodeled ? "_unmodeled" : "");
 				String evaluatorQualifiedName = evaluatorBaseQualifiedName + (unmodeled ? "_unmodeled" : "");
-				;
-				final String testBaseName = configuration.getTargetClass() + "_" + (evaluatorNumber + 1);
+
+				final String testBaseName = configuration.getTargetClass() + "_" + specTag;
 				final String testName = testBaseName + (unmodeled ? "_unmodeled" : "") + "_Test";
 
 				// This evaluator aims to a test case that hit the contract, thus we do not use
@@ -704,43 +711,69 @@ public class TestGenerator {
 			ExpressionStmt targetCall = callsToTargetMethod.get(callsToTargetMethod.size() - 1);
 			targetCall.setLineComment("** Automatically generated test oracle is: " + spec.getDescription()
 					+ ", with guard: " + spec.getGuard());
-			NodeList<Statement> insertionPoint = ((BlockStmt) targetCall.getParentNode().get()).getStatements();
 
-			// add assumptions: the guard of the oracle, plus all preconditions
-			addAssumeClause(spec, targetCall, insertionPoint, targetMethodName);
+			// Identify whether targetCall is inside an existing try-catch block from
+			// EvoSuite
+			Optional<TryStmt> existingTryOpt = targetCall.findAncestor(TryStmt.class);
+			Statement statementToReplace = existingTryOpt.isPresent() ? existingTryOpt.get() : targetCall;
+			NodeList<Statement> insertionPoint = ((BlockStmt) statementToReplace.getParentNode().get()).getStatements();
+
+			// Add assumptions (preconditions and oracle guard) before statementToReplace
+			addAssumeClause(spec, statementToReplace, targetCall, insertionPoint, targetMethodName);
 			for (PreSpecification precond : allSpecs.get(targetMethod).getPreSpecifications()) {
-				addAssumeClause(precond, targetCall, insertionPoint, targetMethodName);
+				addAssumeClause(precond, statementToReplace, targetCall, insertionPoint, targetMethodName);
 			}
 
-			// In any case: fail if the test cases result in catching any exception
-			// (for throws-specs, other than the ones in the oracles that we add below)
-			// Indeed the postcondition failed in these cases.
-			List<CatchClause> originalCatches = cu.findAll(com.github.javaparser.ast.stmt.CatchClause.class, c -> true);
-			for (CatchClause cc : originalCatches) {
-				cc.getBody().addStatement(StaticJavaParser.parseStatement("org.junit.Assert.fail();"));
-			}
-			// add assert
-			if (spec instanceof PostSpecification) { // the postCondition of the oracle, plus all postConditions with
-														// empty guards
+			if (spec instanceof PostSpecification) {
+				// Fail the test if an unexpected exception is caught during postcondition
+				// checking
+				List<CatchClause> originalCatches = cu.findAll(CatchClause.class, c -> true);
+				for (CatchClause cc : originalCatches) {
+					cc.getBody().addStatement(StaticJavaParser.parseStatement("org.junit.Assert.fail();"));
+				}
+
 				addAssertClause((PostSpecification) spec, targetCall, insertionPoint, targetMethodName,
 						targetMethod.getReturnType().getType(), false);
-			} else if (spec instanceof ThrowsSpecification) { // the try-catch block to check for the expected exception
+			} else if (spec instanceof ThrowsSpecification) {
 				String exceptionName = ((ThrowsSpecification) spec).getExceptionTypeName();
-				TryStmt tryStmt = new TryStmt();
-				BlockStmt blockStmt = new BlockStmt();
-				blockStmt.addStatement(targetCall.clone());
+
+				// 1. Build Inner Try-Catch for expected exception
+				TryStmt innerTry = new TryStmt();
+				BlockStmt innerBlock = new BlockStmt();
+				innerBlock.addStatement(targetCall.clone());
+
 				Statement failStmt = StaticJavaParser.parseStatement("org.junit.Assert.fail();");
 				failStmt.setLineComment("** Oracle postcondition: " + spec.getDescription());
-				blockStmt.addStatement(failStmt);
-				tryStmt.setTryBlock(blockStmt);
-				CatchClause catchClause = new CatchClause();
-				catchClause.setParameter(new Parameter(StaticJavaParser.parseType(exceptionName),
+				innerBlock.addStatement(failStmt);
+				innerTry.setTryBlock(innerBlock);
+
+				CatchClause innerCatch = new CatchClause();
+				innerCatch.setParameter(new Parameter(StaticJavaParser.parseType(exceptionName),
 						StaticJavaParser.parseSimpleName("_e__")));
-				NodeList<CatchClause> catches = new NodeList<>();
-				catches.add(catchClause);
-				tryStmt.setCatchClauses(catches);
-				insertionPoint.addBefore(tryStmt, targetCall);
-				insertionPoint.remove(targetCall);
+				innerCatch.setBody(new BlockStmt());
+				innerTry.setCatchClauses(new NodeList<>(innerCatch));
+
+				// 2. Build Outer Try-Catch catching any unexpected Throwable
+				TryStmt outerTry = new TryStmt();
+				BlockStmt outerBlock = new BlockStmt();
+				outerBlock.addStatement(innerTry);
+				outerTry.setTryBlock(outerBlock);
+
+				CatchClause outerCatch = new CatchClause();
+				outerCatch.setParameter(new Parameter(StaticJavaParser.parseType("Throwable"),
+						StaticJavaParser.parseSimpleName("_t__")));
+
+				BlockStmt outerCatchBody = new BlockStmt();
+				outerCatchBody.addStatement(StaticJavaParser
+						.parseStatement("if (_t__ instanceof AssertionError) throw (AssertionError) _t__;"));
+				outerCatchBody.addStatement(StaticJavaParser.parseStatement("org.junit.Assert.fail();"));
+				outerCatch.setBody(outerCatchBody);
+
+				outerTry.setCatchClauses(new NodeList<>(outerCatch));
+
+				// Replace statementToReplace (either existingTry or targetCall) with outerTry
+				insertionPoint.addBefore(outerTry, statementToReplace);
+				insertionPoint.remove(statementToReplace);
 			} else {
 				throw new RuntimeException(
 						"Spec of unexpected type " + spec.getClass().getName() + ": " + spec.getDescription());
@@ -777,7 +810,7 @@ public class TestGenerator {
 	}
 
 	private static void addAssertClause(PostSpecification postCond, ExpressionStmt targetCall,
-			NodeList<Statement> insertionPoint, String targetMethodName, Type targetMethodReturnType,
+			NodeList<Statement> unusedInsertionPoint, String targetMethodName, Type targetMethodReturnType,
 			boolean isGeneralPostCond) {
 		Statement targetCallToConsider = targetCall;
 		String postCondCondition = postCond.getProperty().getConditionText();
@@ -790,23 +823,25 @@ public class TestGenerator {
 		} else {
 			/*
 			 * This test case was searched even if the postCond was not explicitly modelled.
-			 * Thus, we must manually set the post condition in the test case. We set a
-			 * RuntimeException to pinpoint this test case to the analyst.
+			 * Thus, we must manually set the post condition in the test case.
 			 */
+			BlockStmt currentBlock = (BlockStmt) targetCall.getParentNode().get();
 			Statement checkpointStmt = StaticJavaParser.parseStatement("if (true) throw new RuntimeException();");
 			checkpointStmt.setLineComment("Checkpoint as memento of manually adding the assertion");
-			insertionPoint.addBefore(checkpointStmt, targetCall);
+			currentBlock.getStatements().addBefore(checkpointStmt, targetCall);
 			oracle = "\"PLEASE_ADD_RIGHT_CONDITIONS_HERE\".equals(\"\")";
 			comment = "** Toradocu failed to model the postcondition of this oracle, add assertion manually below: "
 					+ postCond.getProperty().getDescription();
 		}
+
 		if (oracle.contains("_methodResult__")) {
 			// targetCall has a return value which is currently not assigned to any variable
 			// in the test case
 			String targetMethodReturnTypeName = targetMethodReturnType.getTypeName();
 
 			// Manage parametric returned type
-			if (targetMethodReturnTypeName.matches("[A-Z]+")) {
+			String rawTypeName = targetMethodReturnTypeName.replaceAll("\\[\\]", "");
+			if (rawTypeName.matches("[A-Z]+")) {
 				Expression exp = targetCall.getExpression();
 				if (exp.isMethodCallExpr()) {
 					try {
@@ -834,26 +869,34 @@ public class TestGenerator {
 			try {
 				Statement targetCallWithAssignment = StaticJavaParser.parseStatement(assignStmt);
 				targetCall.getComment().ifPresent(targetCallWithAssignment::setComment);
-				insertionPoint.replace(targetCall, targetCallWithAssignment);
-				targetCallToConsider = targetCallWithAssignment;
+
+				// Replace directly on the AST node
+				if (targetCall.replace(targetCallWithAssignment)) {
+					targetCallToConsider = targetCallWithAssignment;
+				} else {
+					log.error("Failed to replace target call with assignment in AST.");
+				}
 			} catch (Exception e) {
 				log.error("Parse problem while adapting test case with statement: \n" + "\n postcond is: " + postCond
 						+ "\n oracle is: " + oracle + "\n target call is: " + targetCall
-						+ "\n adapted assignment statement is: " + assignStmt + "\n test case is: "
-						+ insertionPoint.getParentNode());
+						+ "\n adapted assignment statement is: " + assignStmt);
 			}
 		}
+
 		try {
 			Statement assertStmt = StaticJavaParser.parseStatement("org.junit.Assert.assertTrue(" + oracle + ");");
 			assertStmt.setLineComment(comment);
-			insertionPoint.addAfter(assertStmt, targetCallToConsider);
+
+			// Fetch the fresh parent block statements list to ensure the node is found
+			BlockStmt parentBlock = (BlockStmt) targetCallToConsider.getParentNode()
+					.orElseThrow(() -> new IllegalStateException("Target statement has no parent block."));
+			parentBlock.getStatements().addAfter(assertStmt, targetCallToConsider);
 		} catch (Exception e) {
 			throw e;
 		}
-
 	}
 
-	private static void addAssumeClause(Specification spec, ExpressionStmt targetCall,
+	private static void addAssumeClause(Specification spec, Statement targetStmt, ExpressionStmt targetCall,
 			NodeList<Statement> insertionPoint, String targetMethodName) {
 		String guard = spec.getGuard().getConditionText();
 		String condToAssume = null;
@@ -875,10 +918,10 @@ public class TestGenerator {
 						.parseStatement("boolean ___WANT_TO_HIGHLIGHT_UNMODELED_CONDITIONS__ = false;");
 				checkpointStmt1
 						.setLineComment("Checkpoint as memento of manually checking that the proper assumptions hold.");
-				insertionPoint.addBefore(checkpointStmt1, targetCall);
+				insertionPoint.addBefore(checkpointStmt1, targetStmt);
 				Statement checkpointStmt2 = StaticJavaParser.parseStatement(
 						"if (___WANT_TO_HIGHLIGHT_UNMODELED_CONDITIONS__) throw new RuntimeException();");
-				insertionPoint.addBefore(checkpointStmt2, targetCall);
+				insertionPoint.addBefore(checkpointStmt2, targetStmt);
 				condToAssume = "\"PLEASE_ADD_RIGHT_CONDITION_HERE\".equals(\"PLEASE_ADD_RIGHT_CONDITION_HERE\")";
 				comment = "** Toradocu failed to model the guard of this oracle, adapt this assumption manually: "
 						+ spec.getGuard().getDescription();
@@ -892,11 +935,10 @@ public class TestGenerator {
 				Statement assumeStmt = StaticJavaParser
 						.parseStatement("org.junit.Assume.assumeTrue(" + condToAssume + ");");
 				assumeStmt.setLineComment(comment);
-				insertionPoint.addBefore(assumeStmt, targetCall);
+				insertionPoint.addBefore(assumeStmt, targetStmt);
 			} catch (Throwable e) {
 				throw e;
 			}
-
 		}
 	}
 
@@ -1020,6 +1062,7 @@ public class TestGenerator {
 		// retVal.add("-Dno_runtime_dependency");
 		retVal.add("-Dpath_condition_evaluators_dir=" + outputDir);
 		retVal.add("-Demit_tests_incrementally=true");
+		retVal.add("-Dreset_static_fields=true");
 		// retVal.add("-Dcrossover_function=SUSHI_HYBRID"); // non-standard
 		retVal.add("-Dalgorithm=DYNAMOSA");
 		retVal.add("-generateMOSuite");
@@ -1117,38 +1160,39 @@ public class TestGenerator {
 	}
 
 	private static String bytecodeStyleSignature(DocumentedExecutable method) {
-	    boolean isConstructor = method.isConstructor();
-	    
-	    // Extract simple method name (e.g., "predicatedBag" instead of "org.apache.commons.collections4.BagUtils.predicatedBag")
-	    String methodName;
-	    if (isConstructor) {
-	        methodName = "<init>";
-	    } else {
-	        String fullName = method.getName();
-	        int lastDot = fullName.lastIndexOf('.');
-	        methodName = (lastDot != -1) ? fullName.substring(lastDot + 1) : fullName;
-	    }
+		boolean isConstructor = method.isConstructor();
 
-	    StringBuilder formatted = new StringBuilder(methodName).append("(");
+		// Extract simple method name (e.g., "predicatedBag" instead of
+		// "org.apache.commons.collections4.BagUtils.predicatedBag")
+		String methodName;
+		if (isConstructor) {
+			methodName = "<init>";
+		} else {
+			String fullName = method.getName();
+			int lastDot = fullName.lastIndexOf('.');
+			methodName = (lastDot != -1) ? fullName.substring(lastDot + 1) : fullName;
+		}
 
-	    // Format parameter types using reflection
-	    java.lang.reflect.Executable executable = method.getExecutable();
-	    for (Class<?> paramType : executable.getParameterTypes()) {
-	        formatted.append(bytecodeStyleType(paramType.getName()));
-	    }
-	    formatted.append(")");
+		StringBuilder formatted = new StringBuilder(methodName).append("(");
 
-	    // Append return type descriptor
-	    if (isConstructor) {
-	        formatted.append("V");
-	    } else if (executable instanceof java.lang.reflect.Method) {
-	        Class<?> returnType = ((java.lang.reflect.Method) executable).getReturnType();
-	        formatted.append(bytecodeStyleType(returnType.getName()));
-	    } else {
-	        formatted.append("V");
-	    }
+// Format parameter types using reflection
+		java.lang.reflect.Executable executable = method.getExecutable();
+		for (Class<?> paramType : executable.getParameterTypes()) {
+			formatted.append(bytecodeStyleType(paramType.getName()));
+		}
+		formatted.append(")");
 
-	    return formatted.toString();
+// Append return type descriptor
+		if (isConstructor) {
+			formatted.append("V");
+		} else if (executable instanceof java.lang.reflect.Method) {
+			Class<?> returnType = ((java.lang.reflect.Method) executable).getReturnType();
+			formatted.append(bytecodeStyleType(returnType.getName()));
+		} else {
+			formatted.append("V");
+		}
+
+		return formatted.toString();
 	}
 
 	private static String bytecodeStyleType(String typeName) {
