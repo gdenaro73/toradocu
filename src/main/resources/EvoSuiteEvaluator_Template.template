@@ -244,14 +244,38 @@ public class EvoSuiteEvaluator_Template {
 		}
 
 		boolean zeroDistanceException(Object candidate) {
-			try {
-				Class<?> excClass = Class.forName(exceptionCanonicalName());
-				return excClass.isInstance(candidate);
-			} catch (ClassNotFoundException e) {
-				logOnEvosuiteConsole(this.getClass().getName() + 
-						": Failed to load exception class: " + e);
-				return false;
-			}
+			if (!(candidate instanceof Throwable)) {
+		        return false;
+		    }
+		    String expectedName = exceptionCanonicalName();
+		    Class<?> excClass;
+		    try {
+		        excClass = Class.forName(expectedName);
+		    } catch (ClassNotFoundException e) {
+		        try {
+		            excClass = Class.forName("java.lang." + expectedName);
+		        } catch (ClassNotFoundException e2) {
+		            logOnEvosuiteConsole(this.getClass().getName() + ": Failed to load exception class: " + e);
+		            return false;
+		        }
+		    }
+		
+		    // Check direct instance first
+		    if (excClass.isInstance(candidate)) {
+		        return true;
+		    }
+		
+		    // Unbox EvoSuite OverrideMock wrapper if present, then check hierarchy by name
+		    String unboxedName = currentExceptionCanonicalName();
+		    if (excClass.getCanonicalName().equals(unboxedName)) {
+		        return true;
+		    }
+		    try {
+		        Class<?> unboxedClass = Class.forName(unboxedName);
+		        return excClass.isAssignableFrom(unboxedClass);
+		    } catch (ClassNotFoundException e) {
+		        return false;
+		    }
 		}
 		
 		String currentExceptionCanonicalName() {
