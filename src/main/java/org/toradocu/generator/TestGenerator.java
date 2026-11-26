@@ -1062,7 +1062,7 @@ public class TestGenerator {
 		// retVal.add("-Dno_runtime_dependency");
 		retVal.add("-Dpath_condition_evaluators_dir=" + outputDir);
 		retVal.add("-Demit_tests_incrementally=true");
-		retVal.add("-Dreset_static_fields=true");
+		//retVal.add("-Dreset_static_fields=true");
 		// retVal.add("-Dcrossover_function=SUSHI_HYBRID"); // non-standard
 		retVal.add("-Dalgorithm=DYNAMOSA");
 		retVal.add("-generateMOSuite");
