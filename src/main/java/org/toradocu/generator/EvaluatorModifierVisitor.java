@@ -3,11 +3,13 @@ package org.toradocu.generator;
 import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.MethodDeclaration;
+import com.github.javaparser.ast.expr.ArrayAccessExpr;
 import com.github.javaparser.ast.expr.BinaryExpr;
 import com.github.javaparser.ast.expr.BinaryExpr.Operator;
 import com.github.javaparser.ast.expr.DoubleLiteralExpr;
 import com.github.javaparser.ast.expr.EnclosedExpr;
 import com.github.javaparser.ast.expr.Expression;
+import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.expr.UnaryExpr;
 import com.github.javaparser.ast.stmt.Statement;
 import com.github.javaparser.ast.visitor.ModifierVisitor;
@@ -15,6 +17,7 @@ import com.github.javaparser.ast.visitor.ModifierVisitor;
 import static org.toradocu.Toradocu.configuration;
 
 import java.lang.reflect.GenericArrayType;
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
@@ -22,6 +25,9 @@ import java.lang.reflect.TypeVariable;
 import java.lang.reflect.WildcardType;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -59,7 +65,7 @@ public class EvaluatorModifierVisitor extends ModifierVisitor<Object> {
 
 			this.method = method;
 			this.preconds = preconds;
-			this.excludingGuards = excludingGuards;
+			this.excludingGuards = excludingGuards != null ? excludingGuards : new String[0];
 			this.postconds = postconds;
 			this.isThrows = isThrows;
 			this.lookForPostCondViolation = lookForPostCondViolation;
@@ -71,11 +77,11 @@ public class EvaluatorModifierVisitor extends ModifierVisitor<Object> {
 	 * injecting the appropriate source code to get an evaluator for the method.
 	 *
 	 * @param methodDeclaration the method declaration of the method to visit
-	 * @param method            the {@code ExecutableMember} for which to generate
-	 *                          the evaluator
+	 * @param data              the {@code InstrumentationData} for which to
+	 *                          generate the evaluator
 	 * @return the {@code methodDeclaration} modified as and when needed
-	 * @throws NullPointerException if {@code methodDeclaration} or
-	 *                              {@code executableMember} is null
+	 * @throws NullPointerException if {@code methodDeclaration} or {@code data} is
+	 *                              null
 	 */
 	@Override
 	public Node visit(MethodDeclaration methodDeclaration, Object data) {
@@ -136,15 +142,16 @@ public class EvaluatorModifierVisitor extends ModifierVisitor<Object> {
 			log.error("* Method " + configuration.getTargetClass() + "." + instrumentationData.method.getSignature()
 					+ ": Issue while compiling spec into corresponding evaluator: " + "PRECONDS = "
 					+ Arrays.toString(instrumentationData.preconds) + " --- " + "POSTCONDS = "
-					+ Arrays.toString(instrumentationData.postconds));
+					+ Arrays.toString(instrumentationData.postconds), e);
 			return methodDeclaration;
 		}
 	}
 
 	private String escapedQuotes(String s) {
-		if (s == null)
+		if (s == null) {
 			return "";
-		return s.replace("\\", "\\\\").replace("\"", "\\\"");
+		}
+		return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n");
 	}
 
 	private void addExceptionDistanceCalculator(MethodDeclaration methodDeclaration, DocumentedExecutable spec,
@@ -166,31 +173,43 @@ public class EvaluatorModifierVisitor extends ModifierVisitor<Object> {
 					blockStmt -> blockStmt.replace(blockStmt.getStatement(0), StaticJavaParser.parseStatement(code)));
 		}
 		for (int i = 0; i < conds.length; ++i) {
-			String cond = addCasting(conds[i], documentedExecutable);
-			Expression condExpr = StaticJavaParser.parseExpression(cond);
-			Expression condDistance = turnConditionToConditionDistance(condExpr.clone(), false);
-			String formattedCond = condExpr.toString().replace("receiverObjectID", RECEIVEROBJECT_FIELD)
-					.replace("args", ARGS_FIELD).replace("methodResultID", RETVAL_FIELD);
-			String formattedCondDistance = condDistance.toString().replace("receiverObjectID", RECEIVEROBJECT_FIELD)
-					.replace("args", ARGS_FIELD).replace("methodResultID", RETVAL_FIELD);
+			Expression condExpr = addCasting(StaticJavaParser.parseExpression(conds[i]), documentedExecutable);
+			Expression condDistance = turnConditionToConditionDistance(condExpr.clone(), aimToNotSatisfiedConds);
+			replacePlaceholders(condExpr);
+			replacePlaceholders(condDistance);
 			String typeOfCalculator = aimToNotSatisfiedConds ? "NegConditionDistanceCalculator"
 					: "ConditionDistanceCalculator";
 			String code = "algo.calculators.add(new " + typeOfCalculator + "() {\n" + "    boolean condition()  {\n"
-					+ "        return " + formattedCond + ";\n" + "    }\n" + "    double cdistance()  {\n"
-					+ "        return " + formattedCondDistance + ";\n" + "    }\n" + "});\n";
+					+ "        return " + condExpr + ";\n" + "    }\n" + "    double cdistance()  {\n"
+					+ "        return " + condDistance + ";\n" + "    }\n" + "});\n";
 			methodDeclaration.getBody()
 					.ifPresent(blockStmt -> blockStmt.addStatement(1, StaticJavaParser.parseStatement(code)));
 		}
+	}
+
+	private static void replacePlaceholders(Expression expr) {
+		expr.findAll(NameExpr.class).forEach(name -> {
+			String id = name.getNameAsString();
+			if (id.equals(Configuration.RECEIVER) || id.equals("receiverObjectID")) {
+				name.setName(RECEIVEROBJECT_FIELD);
+			} else if (id.equals("args")) {
+				name.setName(ARGS_FIELD);
+			} else if (id.equals(Configuration.RETURN_VALUE) || id.equals("methodResultID")) {
+				name.setName(RETVAL_FIELD);
+			}
+		});
 	}
 
 	private boolean isBooleanExpr(Expression expr) {
 		while (expr.isEnclosedExpr()) {
 			expr = expr.asEnclosedExpr().getInner();
 		}
-		if (expr.isBooleanLiteralExpr())
+		if (expr.isBooleanLiteralExpr()) {
 			return true;
-		if (expr.isUnaryExpr() && expr.asUnaryExpr().getOperator() == UnaryExpr.Operator.LOGICAL_COMPLEMENT)
+		}
+		if (expr.isUnaryExpr() && expr.asUnaryExpr().getOperator() == UnaryExpr.Operator.LOGICAL_COMPLEMENT) {
 			return true;
+		}
 		if (expr.isBinaryExpr()) {
 			BinaryExpr.Operator op = expr.asBinaryExpr().getOperator();
 			return op == BinaryExpr.Operator.EQUALS || op == BinaryExpr.Operator.NOT_EQUALS
@@ -201,10 +220,26 @@ public class EvaluatorModifierVisitor extends ModifierVisitor<Object> {
 		return false;
 	}
 
+	private static Expression guardedBooleanDistance(Expression cond, boolean negate) {
+		Expression inner = cond;
+		while (inner.isEnclosedExpr()) {
+			inner = inner.asEnclosedExpr().getInner();
+		}
+		if (inner.isBooleanLiteralExpr()) {
+			boolean satisfied = negate ? !inner.asBooleanLiteralExpr().getValue()
+					: inner.asBooleanLiteralExpr().getValue();
+			return new DoubleLiteralExpr(satisfied ? 0.0 : 1.0);
+		}
+		String condStr = negate ? "!(" + cond + ")" : "(" + cond + ")";
+		return StaticJavaParser.parseExpression("((" + condStr + ") ? 0.0 : 1.0)");
+	}
+
 	private Expression turnConditionToConditionDistance(Expression cond, boolean negate) {
 		if (cond.isEnclosedExpr()) {
 			EnclosedExpr enclosed = cond.asEnclosedExpr();
 			return new EnclosedExpr(turnConditionToConditionDistance(enclosed.getInner(), negate));
+		} else if (cond.isUnaryExpr() && cond.asUnaryExpr().getOperator() == UnaryExpr.Operator.LOGICAL_COMPLEMENT) {
+			return turnConditionToConditionDistance(cond.asUnaryExpr().getExpression(), !negate);
 		} else if (cond.isBinaryExpr()) {
 			BinaryExpr binaryCond = cond.asBinaryExpr();
 			Expression left = binaryCond.getLeft();
@@ -224,12 +259,12 @@ public class EvaluatorModifierVisitor extends ModifierVisitor<Object> {
 			if (right.isBooleanLiteralExpr() && (op == Operator.EQUALS || op == Operator.NOT_EQUALS)) {
 				boolean isFalse = !right.asBooleanLiteralExpr().getValue();
 				boolean isEquals = (op == Operator.EQUALS);
-				boolean newNegate = negate ? (isEquals ? !isFalse : isFalse) : (isEquals ? isFalse : !isFalse);
+				boolean newNegate = negate ^ isFalse ^ !isEquals;
 				return turnConditionToConditionDistance(left, newNegate);
 			} else if (left.isBooleanLiteralExpr() && (op == Operator.EQUALS || op == Operator.NOT_EQUALS)) {
 				boolean isFalse = !left.asBooleanLiteralExpr().getValue();
 				boolean isEquals = (op == Operator.EQUALS);
-				boolean newNegate = negate ? (isEquals ? !isFalse : isFalse) : (isEquals ? isFalse : !isFalse);
+				boolean newNegate = negate ^ isFalse ^ !isEquals;
 				return turnConditionToConditionDistance(right, newNegate);
 			}
 
@@ -239,25 +274,38 @@ public class EvaluatorModifierVisitor extends ModifierVisitor<Object> {
 				boolean isEquals = (op == Operator.EQUALS);
 				boolean sameState = negate ? !isEquals : isEquals;
 
+				Expression leftClone = left.clone();
+				Expression rightClone = right.clone();
+				Expression notLeft = new UnaryExpr(new EnclosedExpr(left.clone()),
+						UnaryExpr.Operator.LOGICAL_COMPLEMENT);
+				Expression notRight = new UnaryExpr(new EnclosedExpr(right.clone()),
+						UnaryExpr.Operator.LOGICAL_COMPLEMENT);
+
 				Expression term1, term2;
 				if (sameState) {
 					// (left && right) || (!left && !right)
-					term1 = new BinaryExpr(left, right, Operator.AND);
-					term2 = new BinaryExpr(new UnaryExpr(left, UnaryExpr.Operator.LOGICAL_COMPLEMENT),
-							new UnaryExpr(right, UnaryExpr.Operator.LOGICAL_COMPLEMENT), Operator.AND);
+					term1 = new BinaryExpr(leftClone, rightClone, Operator.AND);
+					term2 = new BinaryExpr(notLeft, notRight, Operator.AND);
 				} else {
 					// (left && !right) || (!left && right)
-					term1 = new BinaryExpr(left, new UnaryExpr(right, UnaryExpr.Operator.LOGICAL_COMPLEMENT),
-							Operator.AND);
-					term2 = new BinaryExpr(new UnaryExpr(left, UnaryExpr.Operator.LOGICAL_COMPLEMENT), right,
-							Operator.AND);
+					term1 = new BinaryExpr(leftClone, notRight, Operator.AND);
+					term2 = new BinaryExpr(notLeft, rightClone, Operator.AND);
 				}
 				Expression equiv = new BinaryExpr(new EnclosedExpr(term1), new EnclosedExpr(term2), Operator.OR);
 				return turnConditionToConditionDistance(equiv, false);
 			}
 
-			// 4. Handle numeric comparisons
+			// 4. Handle bitwise boolean operators and numeric/reference comparisons
 			else {
+				if (op == Operator.BINARY_AND || op == Operator.BINARY_OR || op == Operator.XOR) {
+					return guardedBooleanDistance(cond, negate);
+				}
+				if (op != Operator.EQUALS && op != Operator.NOT_EQUALS && op != Operator.GREATER
+						&& op != Operator.GREATER_EQUALS && op != Operator.LESS && op != Operator.LESS_EQUALS) {
+					throw new IllegalArgumentException(
+							"Unsupported binary operator in condition distance: " + op + " in " + cond);
+				}
+
 				Operator turnedOp = op;
 				if (negate) {
 					switch (op) {
@@ -279,28 +327,21 @@ public class EvaluatorModifierVisitor extends ModifierVisitor<Object> {
 					case LESS_EQUALS:
 						turnedOp = Operator.GREATER;
 						break;
-					case BINARY_AND:
-					case BINARY_OR:
-					case XOR:
-						return new DoubleLiteralExpr(1);
 					default:
-						throw new IllegalArgumentException(
-								"Unsupported binary operator in condition distance: " + op + " in " + cond);
+						break;
 					}
 				}
 
 				boolean constantDistance = (turnedOp == Operator.NOT_EQUALS);
 				if (!constantDistance && turnedOp == Operator.EQUALS) {
-					// check if it is == for comparing references
-					ArrayList<Expression> wl = new ArrayList<>();
-					wl.add(left);
-					wl.add(right);
-					for (Expression e : wl) {
+					// Check if == compares non-numeric values or references
+					for (Expression e : Arrays.asList(left, right)) {
 						while (e.isEnclosedExpr()) {
 							e = e.asEnclosedExpr().getInner();
 						}
-						if (e.isNullLiteralExpr() || e.isFieldAccessExpr()
-								|| (e.isCastExpr() && !e.asCastExpr().getType().isPrimitiveType())) {
+						if (e.isNullLiteralExpr() || e.isFieldAccessExpr() || e.isStringLiteralExpr() || e.isClassExpr()
+								|| e.isObjectCreationExpr() || e.isThisExpr() || e.isArrayCreationExpr()
+								|| (e.isCastExpr() && !isNumericType(e.asCastExpr().getType()))) {
 							constantDistance = true;
 							break;
 						}
@@ -308,90 +349,130 @@ public class EvaluatorModifierVisitor extends ModifierVisitor<Object> {
 				}
 
 				if (constantDistance) {
+					String exprStr = "(" + left + ") " + turnedOp.asString() + " (" + right + ")";
+					return StaticJavaParser.parseExpression("((" + exprStr + ") ? 0.0 : 1.0)");
+				}
+
+				String l = "((" + left + ") - 0.0)";
+				String r = "((" + right + ") - 0.0)";
+				switch (turnedOp) {
+				case EQUALS:
+					return StaticJavaParser.parseExpression(
+							"((" + left + ") == (" + right + ") ? 0.0 : Math.abs(" + l + " - " + r + "))");
+				case LESS:
+					return StaticJavaParser.parseExpression(
+							"((" + left + ") < (" + right + ") ? 0.0 : (" + l + " - " + r + ") + 1.0)");
+				case LESS_EQUALS:
+					return StaticJavaParser
+							.parseExpression("((" + left + ") <= (" + right + ") ? 0.0 : (" + l + " - " + r + "))");
+				case GREATER:
+					return StaticJavaParser.parseExpression(
+							"((" + left + ") > (" + right + ") ? 0.0 : (" + r + " - " + l + ") + 1.0)");
+				case GREATER_EQUALS:
+					return StaticJavaParser
+							.parseExpression("((" + left + ") >= (" + right + ") ? 0.0 : (" + r + " - " + l + "))");
+				default:
 					return new DoubleLiteralExpr(1);
-				} else {
-					if (turnedOp == Operator.EQUALS) {
-						toString();
-					}
-					BinaryExpr distance = new BinaryExpr(new EnclosedExpr(left), new EnclosedExpr(right),
-							Operator.MINUS);
-					return distance;
 				}
 			}
 		} else {
-			return new DoubleLiteralExpr(1);
+			return guardedBooleanDistance(cond, negate);
 		}
 	}
 
 	/**
-	 * Add the appropriate cast to each mention of a method argument or target in a
-	 * given Java boolean condition.
+	 * Add the appropriate cast to each mention of a method argument, return value,
+	 * or target in a parsed Java boolean condition.
 	 *
-	 * @param condition the Java boolean condition to which add the casts
-	 * @param method    the method to which the {@code condition} belongs
-	 * @return the input condition with casted method arguments and target
-	 * @throws NullPointerException if {@code condition} or {@code method} is null
+	 * @param condExpr the parsed Java boolean condition AST
+	 * @param method   the method to which the condition belongs
+	 * @return the condition AST with casted method arguments, return value, and
+	 *         target
+	 * @throws NullPointerException if {@code condExpr} or {@code method} is null
 	 */
-	private static String addCasting(String condition, DocumentedExecutable method) {
-		Checks.nonNullParameter(condition, "condition");
+	private static Expression addCasting(Expression condExpr, DocumentedExecutable method) {
+		Checks.nonNullParameter(condExpr, "condExpr");
 		Checks.nonNullParameter(method, "method");
 
-		java.lang.reflect.Type[] genericParamTypes = null;
+		Type[] genericParamTypes = null;
 		if (method.getExecutable() != null) {
-			genericParamTypes = method.getExecutable().getGenericParameterTypes();
+			Type[] candidate = method.getExecutable().getGenericParameterTypes();
+			if (candidate.length == method.getParameters().size()) {
+				genericParamTypes = candidate;
+			}
 		}
 
+		List<String> paramTypes = new ArrayList<>();
 		int index = 0;
 		for (DocumentedParameter parameter : method.getParameters()) {
-			String type;
-			if (genericParamTypes != null && index < genericParamTypes.length) {
-				type = formatTypeForCasting(genericParamTypes[index]);
+			if (genericParamTypes != null) {
+				paramTypes.add(formatType(genericParamTypes[index]));
 			} else {
-				type = formatTypeForCasting(parameter.getType());
+				paramTypes.add(formatType(parameter.getType()));
 			}
-			condition = condition.replaceAll("args\\[" + index + "\\](?!\\d)", "((" + type + ") args[" + index + "])");
 			index++;
 		}
 
-		// Casting of result object in condition.
-		String returnType = formatTypeForCasting(method.getReturnType().getType());
-		if (!returnType.equals("void")) {
-			condition = condition.replace(Configuration.RETURN_VALUE,
-					"((" + returnType + ")" + Configuration.RETURN_VALUE + ")");
+		// Cast args[i] via AST so string literals and field accesses (e.g.,
+		// obj.args[0]) are untouched.
+		for (ArrayAccessExpr aae : condExpr.findAll(ArrayAccessExpr.class)) {
+			if (aae.getName().isNameExpr() && aae.getName().asNameExpr().getNameAsString().equals("args")
+					&& aae.getIndex().isIntegerLiteralExpr()) {
+				int argIndex = aae.getIndex().asIntegerLiteralExpr().asNumber().intValue();
+				if (argIndex >= 0 && argIndex < paramTypes.size()) {
+					Expression casted = StaticJavaParser
+							.parseExpression("((" + paramTypes.get(argIndex) + ") args[" + argIndex + "])");
+					if (aae == condExpr) {
+						condExpr = casted;
+					} else {
+						aae.replace(casted);
+					}
+				}
+			}
 		}
 
-		// Casting of target object in condition.
-		String type = method.getDeclaringClass().getName().replace('$', '.');
-		condition = condition.replace(Configuration.RECEIVER, "((" + type + ") " + Configuration.RECEIVER + ")");
-
-		return condition;
-	}
-
-	private static String simpleTypeName(Type type) {
-		if (type instanceof TypeVariable) {
-			return "java.lang.Object";
-		} else if (type instanceof WildcardType) {
-			// TODO: shall we consider the lowerbound type? ((WildcardType)
-			// type).getLowerBounds();
-			return "java.lang.Object";
-		} else if (type instanceof GenericArrayType) {
-			return simpleTypeName(((GenericArrayType) type).getGenericComponentType()) + "[]";
-		} else {
-			return type.getTypeName();
+		// Resolve return type (preserving generic arguments for methods).
+		Type rawReturnType = null;
+		if (method.getExecutable() instanceof Method) {
+			rawReturnType = ((Method) method.getExecutable()).getGenericReturnType();
+		} else if (method.getReturnType() != null) {
+			rawReturnType = method.getReturnType().getType();
 		}
+		String returnType = rawReturnType != null ? formatType(rawReturnType) : "void";
+		String receiverType = method.getDeclaringClass().getName().replace('$', '.');
+
+		// Cast methodResultID and receiverObjectID via AST.
+		for (NameExpr nameExpr : condExpr.findAll(NameExpr.class)) {
+			String name = nameExpr.getNameAsString();
+			Expression casted = null;
+			if (!returnType.equals("void") && name.equals(Configuration.RETURN_VALUE)) {
+				casted = StaticJavaParser.parseExpression("((" + returnType + ") " + Configuration.RETURN_VALUE + ")");
+			} else if (name.equals(Configuration.RECEIVER)) {
+				casted = StaticJavaParser.parseExpression("((" + receiverType + ") " + Configuration.RECEIVER + ")");
+			}
+			if (casted != null) {
+				if (nameExpr == condExpr) {
+					condExpr = casted;
+				} else {
+					nameExpr.replace(casted);
+				}
+			}
+		}
+
+		return condExpr;
 	}
 
-	private static String formatType(Type type, boolean inTypeArguments) {
-		return formatType(type, inTypeArguments, new java.util.HashSet<>());
+	private static String formatType(Type type) {
+		return formatType(type, new HashSet<>());
 	}
 
 	/**
-	 * Formats a reflect Type for casting in non-generic generated code. - Replaces
+	 * Formats a reflect Type for casting in non-generic generated code. Replaces
 	 * type variables (e.g., T, K) and wildcards (?) with java.lang.Object (or their
-	 * upper bound) to avoid wildcard capture errors during compilation. - Preserves
-	 * concrete generic arguments (e.g., Map<java.lang.Object, java.lang.Integer>).
+	 * upper bound) to avoid wildcard capture errors during compilation, while
+	 * preserving concrete generic arguments and primitive types.
 	 */
-	private static String formatType(Type type, boolean inTypeArguments, java.util.Set<TypeVariable<?>> visitedTypeVars) {
+	private static String formatType(Type type, Set<TypeVariable<?>> visitedTypeVars) {
 		if (type == null) {
 			return "java.lang.Object";
 		}
@@ -399,21 +480,22 @@ public class EvaluatorModifierVisitor extends ModifierVisitor<Object> {
 		if (type instanceof Class<?>) {
 			Class<?> clazz = (Class<?>) type;
 			if (clazz.isArray()) {
-				return formatType(clazz.getComponentType(), inTypeArguments, visitedTypeVars) + "[]";
+				return formatType(clazz.getComponentType(), visitedTypeVars) + "[]";
 			}
 			return clazz.getName().replace('$', '.');
 		} else if (type instanceof ParameterizedType) {
 			ParameterizedType pType = (ParameterizedType) type;
-			String raw = formatType(pType.getRawType(), inTypeArguments, visitedTypeVars);
+			String raw = formatType(pType.getRawType(), visitedTypeVars);
 			Type[] args = pType.getActualTypeArguments();
 			if (args == null || args.length == 0) {
 				return raw;
 			}
 			StringBuilder sb = new StringBuilder(raw).append("<");
 			for (int i = 0; i < args.length; i++) {
-				if (i > 0)
+				if (i > 0) {
 					sb.append(", ");
-				sb.append(formatType(args[i], true, visitedTypeVars));
+				}
+				sb.append(formatType(args[i], visitedTypeVars));
 			}
 			sb.append(">");
 			return sb.toString();
@@ -422,40 +504,51 @@ public class EvaluatorModifierVisitor extends ModifierVisitor<Object> {
 			if (visitedTypeVars.contains(typeVar)) {
 				return "java.lang.Object";
 			}
-			java.util.Set<TypeVariable<?>> newVisited = new java.util.HashSet<>(visitedTypeVars);
+			Set<TypeVariable<?>> newVisited = new HashSet<>(visitedTypeVars);
 			newVisited.add(typeVar);
 			Type[] bounds = typeVar.getBounds();
 			if (bounds != null && bounds.length > 0 && bounds[0] != Object.class) {
-				return formatType(bounds[0], inTypeArguments, newVisited);
+				return formatType(bounds[0], newVisited);
 			}
 			return "java.lang.Object";
 		} else if (type instanceof WildcardType) {
 			WildcardType wType = (WildcardType) type;
 			Type[] upperBounds = wType.getUpperBounds();
 			if (upperBounds != null && upperBounds.length > 0 && upperBounds[0] != Object.class) {
-				return formatType(upperBounds[0], inTypeArguments, visitedTypeVars);
+				return formatType(upperBounds[0], visitedTypeVars);
 			}
 			return "java.lang.Object";
 		} else if (type instanceof GenericArrayType) {
 			GenericArrayType gType = (GenericArrayType) type;
-			return formatType(gType.getGenericComponentType(), inTypeArguments, visitedTypeVars) + "[]";
+			return formatType(gType.getGenericComponentType(), visitedTypeVars) + "[]";
 		} else {
 			return type.getTypeName().replace('$', '.');
 		}
 	}
-	
-	private static String formatTypeForCasting(Type type) {
-	    String typeName = formatType(type, false);
-	    switch (typeName) {
-	        case "boolean": return "java.lang.Boolean";
-	        case "int":     return "java.lang.Integer";
-	        case "double":  return "java.lang.Double";
-	        case "long":    return "java.lang.Long";
-	        case "float":   return "java.lang.Float";
-	        case "short":   return "java.lang.Short";
-	        case "byte":    return "java.lang.Byte";
-	        case "char":    return "java.lang.Character";
-	        default:        return typeName;
-	    }
+
+	private static boolean isNumericType(com.github.javaparser.ast.type.Type type) {
+		if (type.isPrimitiveType()) {
+			return type.asPrimitiveType().getType() != com.github.javaparser.ast.type.PrimitiveType.Primitive.BOOLEAN;
+		}
+		String name = type.asString();
+		switch (name) {
+		case "Byte":
+		case "java.lang.Byte":
+		case "Short":
+		case "java.lang.Short":
+		case "Integer":
+		case "java.lang.Integer":
+		case "Long":
+		case "java.lang.Long":
+		case "Float":
+		case "java.lang.Float":
+		case "Double":
+		case "java.lang.Double":
+		case "Character":
+		case "java.lang.Character":
+			return true;
+		default:
+			return false;
+		}
 	}
 }
