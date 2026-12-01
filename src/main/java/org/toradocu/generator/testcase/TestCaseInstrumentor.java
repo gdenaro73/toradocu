@@ -1,11 +1,6 @@
-package org.toradocu.generator;
-
-import static org.toradocu.Toradocu.configuration;
+package org.toradocu.generator.testcase;
 
 import java.io.File;
-import java.io.FileNotFoundException;
-import java.io.FileOutputStream;
-import java.io.IOException;
 import java.lang.reflect.Type;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -15,33 +10,29 @@ import java.util.Optional;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.toradocu.extractor.Comment;
 import org.toradocu.extractor.DocumentedExecutable;
-import org.toradocu.translator.Matcher;
-import org.toradocu.translator.Parser;
-import org.toradocu.translator.PropositionSeries;
-import org.toradocu.translator.Matcher.WordType;
+import org.toradocu.generator.IdentifyCallsToEnrichVisitor;
+import org.toradocu.generator.SupportStructure;
+import org.toradocu.generator.TestGeneratorSummaryData;
 
 import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.NodeList;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.Parameter;
+import com.github.javaparser.ast.expr.CastExpr;
 import com.github.javaparser.ast.expr.Expression;
+import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.stmt.BlockStmt;
 import com.github.javaparser.ast.stmt.CatchClause;
 import com.github.javaparser.ast.stmt.ExpressionStmt;
 import com.github.javaparser.ast.stmt.Statement;
 import com.github.javaparser.ast.stmt.TryStmt;
+import com.github.javaparser.ast.type.WildcardType;
 import com.github.javaparser.ast.visitor.VoidVisitor;
-import com.github.javaparser.resolution.UnsolvedSymbolException;
-import com.github.javaparser.symbolsolver.JavaSymbolSolver;
-import com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver;
-import com.github.javaparser.symbolsolver.resolution.typesolvers.JarTypeSolver;
-import com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver;
-import com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver;
+import com.github.javaparser.resolution.declarations.ResolvedMethodDeclaration;
+import com.github.javaparser.resolution.types.ResolvedType;
 
-import edu.stanford.nlp.semgraph.SemanticGraph;
 import randoop.condition.specification.OperationSpecification;
 import randoop.condition.specification.PostSpecification;
 import randoop.condition.specification.PreSpecification;
@@ -54,42 +45,14 @@ public class TestCaseInstrumentor {
 
 	public static void enrichTestWithOracle(Path testsDir, String testName, DocumentedExecutable targetMethod,
 			Specification spec, Map<DocumentedExecutable, OperationSpecification> allSpecs) {
-		final Path testCaseAbsPath = testsDir.resolve(testName.replace('.', File.separatorChar) + ".java");
-		File currentTestCase = new File(testCaseAbsPath.toUri());
-		if (!currentTestCase.exists()) {
-			return; // nothing to do, since EvoSuite failed to generate this test case
+		TestCaseSourceIO sourceIO = new TestCaseSourceIO();
+		Path testCasePath = sourceIO.resolveTestCasePath(testsDir, testName);
+		Optional<CompilationUnit> parsedCu = sourceIO.parse(testCasePath);
+		if (!parsedCu.isPresent()) {
+			return; // nothing to do, since EvoSuite failed to generate (or we could not parse) this
+					// test case
 		}
-
-		CombinedTypeSolver combinedTypeSolver = new CombinedTypeSolver();
-		combinedTypeSolver.add(new JavaParserTypeSolver(configuration.sourceDir));
-		combinedTypeSolver.add(new ReflectionTypeSolver());
-		try {
-			combinedTypeSolver.add(new JarTypeSolver(configuration.getEvoSuiteJar()));
-		} catch (IOException e) {
-			log.error("Wrong path to Evosuite lib.", e);
-		}
-		JavaSymbolSolver symbolSolver = new JavaSymbolSolver(combinedTypeSolver);
-		StaticJavaParser.getConfiguration().setSymbolResolver(symbolSolver);
-		CompilationUnit cu = null;
-		try {
-			cu = StaticJavaParser.parse(currentTestCase);
-		} catch (FileNotFoundException e) {
-			log.error("Test case not found while trying to parse it.", e);
-		}
-
-		// Create test case without oracle instrumentation
-		/*
-		 * String tcPath = currentTestCase.toString(); String tcPathNew =
-		 * tcPath.substring(0,tcPath.lastIndexOf(".java"))+"_no_oracle.java";
-		 * Optional<ClassOrInterfaceDeclaration> clax =
-		 * cu.findFirst(ClassOrInterfaceDeclaration.class, c->true); String
-		 * originalClaxName = clax.get().getNameAsString();
-		 * clax.get().setName(originalClaxName+"_no_oracle"); try (FileOutputStream
-		 * output = new FileOutputStream(tcPathNew)) {
-		 * output.write(cu.toString().getBytes()); } catch (IOException e) {
-		 * log.error("Error while duplicating original test case to file: " +
-		 * currentTestCase, e); } clax.get().setName(originalClaxName);
-		 */
+		CompilationUnit cu = parsedCu.get();
 
 		// In any case: throw an exception if a failure-driven test case completed
 		// without pinpointing any failure.
@@ -106,41 +69,16 @@ public class TestCaseInstrumentor {
 
 		String targetMethodName = targetMethod.getName().substring(targetMethod.getName().lastIndexOf('.') + 1);
 
-		List<MethodDeclaration> methodDeclarations = cu.findAll(com.github.javaparser.ast.body.MethodDeclaration.class,
-				c -> true);
-		for (MethodDeclaration m : methodDeclarations) {
-			String testMethodName = "test";
-			testMethodName += capitalizeFirstChar(targetMethodName);
-			testMethodName += "_";
-			if (spec instanceof ThrowsSpecification) {
-				ThrowsSpecification throwsSpec = (ThrowsSpecification) spec;
-				String excName = throwsSpec.getExceptionTypeName();
-				testMethodName += excName.substring(excName.lastIndexOf('.') + 1);
-				String guardText = spec.getGuard().getDescription();
-				testMethodName += "_";
-				testMethodName += extractTextForTestName(guardText, targetMethod);
-			} else if (spec instanceof PostSpecification) {
-				PostSpecification postSpec = (PostSpecification) spec;
-				String propertyText = postSpec.getProperty().getDescription();
-				testMethodName += extractTextForTestName(propertyText, targetMethod);
-				/*
-				 * String resultText = propertyText.indexOf("if") >= 0 ?
-				 * propertyText.substring(0, propertyText.indexOf("if")) : propertyText;
-				 * testMethodName += extractTextForTestName(resultText, targetMethod); String
-				 * guardText = propertyText.indexOf("if") >= 0 ?
-				 * propertyText.substring(propertyText.indexOf("if")) : null; if (guardText !=
-				 * null) { testMethodName += "_"; testMethodName +=
-				 * extractTextForTestName(guardText, targetMethod); }
-				 */
-			}
-			m.setName(testMethodName);
-		}
+		TestCaseRenamer.renameTestMethods(cu, targetMethod, spec);
 
 		List<ExpressionStmt> callsToTargetMethodTest = new ArrayList<ExpressionStmt>();
 		SupportStructure ss = new SupportStructure(targetMethod, callsToTargetMethodTest);
 		VoidVisitor<SupportStructure> visitor = new IdentifyCallsToEnrichVisitor();
 		visitor.visit(cu, ss);
 		List<ExpressionStmt> callsToTargetMethod = ss.getTargetCallsList();
+
+		// Bridge uncompilable EvoSuite parameterized casts via (Object)
+		TestCaseAstSanitizer.sanitizeGenericCasts(cu);
 
 		if (callsToTargetMethod.isEmpty()) {
 			TestGeneratorSummaryData._I().incTestCasesWithoutTargetMehtod();
@@ -256,33 +194,55 @@ public class TestCaseInstrumentor {
 			}
 		}
 
+		// Erase conflicting wildcard/generic arguments in generic method calls
+		GenericCallSanitizer.sanitize(cu);
+
+		// Widen generic return variables whose runtime values may be heap-polluted
+		TestCaseAstSanitizer.sanitizeGenericReturnVariables(cu);
+
 		// write out the enriched test case
-		try (FileOutputStream output = new FileOutputStream(currentTestCase)) {
-			output.write(cu.toString().getBytes());
-		} catch (IOException e) {
-			log.error("Error while writing the enriched test case to file: " + currentTestCase, e);
-		}
-
+		sourceIO.write(testCasePath, cu);
 	}
 
-	private static String extractTextForTestName(String description, DocumentedExecutable method) {
-		String text = "";
-		List<PropositionSeries> props = Parser.parse(new Comment(description), method);
-		for (PropositionSeries p : props) {
-			SemanticGraph sg = p.getSemanticGraph();
-			List<String> words = Matcher.relevantWords(sg.vertexListSorted(), WordType.NN, WordType.WP, WordType.JJ,
-					WordType.PR, WordType.FW, WordType.SYM, WordType.VB, WordType.CC, WordType.IN, WordType.TO,
-					WordType.EX, WordType.RB, WordType.WRB);
-			for (String w : words) {
-				text += capitalizeFirstChar(w);
+	/**
+	 * Resolves the concrete instantiated return type of {@code targetCall} (e.g.,
+	 * {@code java.util.Collection<java.lang.Integer>}) instead of collapsing all
+	 * parameterized return types to unbounded wildcards.
+	 */
+	private static String resolveActualReturnType(ExpressionStmt targetCall, Type reflectiveReturnType) {
+		Expression exp = targetCall.getExpression();
+		if (exp.isMethodCallExpr()) {
+			MethodCallExpr callExpr = exp.asMethodCallExpr();
+			try {
+				ResolvedType resolved = callExpr.calculateResolvedType();
+				if (AstTypeUtils.isDenotableConcreteType(resolved)) {
+					return resolved.describe();
+				}
+			} catch (Exception e) {
+				log.debug("Direct return type resolution failed for: " + callExpr, e);
 			}
-		}
-		text = text.replaceAll("[^A-Za-z_$0-9]", "");
-		return text;
-	}
 
-	private static String capitalizeFirstChar(String string) {
-		return string.substring(0, 1).toUpperCase() + string.substring(1);
+			try {
+				ResolvedMethodDeclaration decl = callExpr.resolve();
+				Map<String, ResolvedType> bindings = AstTypeUtils.inferTypeVariablesFromArgs(callExpr, decl);
+				Optional<String> substituted = AstTypeUtils.describeWithBindings(decl.getReturnType(), bindings);
+				if (substituted.isPresent()) {
+					return substituted.get();
+				}
+			} catch (Exception e) {
+				log.warn("Failure in symbol solving to determine actually returned parametric type for: " + callExpr
+						+ ". Falling back to reflection.", e);
+			}
+		} else {
+			log.error("A constructor should not return any value. Error in expr: " + exp.toString());
+		}
+
+		String fallback = reflectiveReturnType.getTypeName();
+		String rawTypeName = fallback.replaceAll("\\[\\]", "");
+		if (rawTypeName.matches("[A-Z]+")) {
+			fallback = fallback.replaceAll("[A-Z]+", "Object");
+		}
+		return AstTypeUtils.wildcardTopLevelTypeArgs(fallback);
 	}
 
 	private static void addAssertClause(PostSpecification postCond, ExpressionStmt targetCall,
@@ -313,28 +273,7 @@ public class TestCaseInstrumentor {
 		if (oracle.contains("_methodResult__")) {
 			// targetCall has a return value which is currently not assigned to any variable
 			// in the test case
-			String targetMethodReturnTypeName = targetMethodReturnType.getTypeName();
-
-			// Manage parametric returned type
-			String rawTypeName = targetMethodReturnTypeName.replaceAll("\\[\\]", "");
-			if (rawTypeName.matches("[A-Z]+")) {
-				Expression exp = targetCall.getExpression();
-				if (exp.isMethodCallExpr()) {
-					try {
-						targetMethodReturnTypeName = exp.asMethodCallExpr().resolve().getReturnType().erasure()
-								.describe();
-					} catch (UnsolvedSymbolException e) {
-						log.warn(
-								"Failure in symbol solving to determine actually returned parametric type. Object will be used as a fallback.");
-						targetMethodReturnTypeName = targetMethodReturnType.getTypeName().replaceAll("[A-Z]+",
-								"Object");
-					}
-				} else {
-					log.error("A constructor should not return any value. Error in expr: " + exp.toString());
-				}
-			}
-
-			targetMethodReturnTypeName = targetMethodReturnTypeName.replaceAll("<[A-Za-z0-9_$? ]+>", "<?>");
+			String targetMethodReturnTypeName = resolveActualReturnType(targetCall, targetMethodReturnType);
 
 			// Remove comments from expression before string conversion to prevent line
 			// comments from breaking Java syntax
@@ -361,12 +300,15 @@ public class TestCaseInstrumentor {
 
 		try {
 			Statement assertStmt = StaticJavaParser.parseStatement("org.junit.Assert.assertTrue(" + oracle + ");");
+			TestCaseAstSanitizer.sanitizeCardinalityCalls(assertStmt);
 			assertStmt.setLineComment(comment);
 
 			// Fetch the fresh parent block statements list to ensure the node is found
 			BlockStmt parentBlock = (BlockStmt) targetCallToConsider.getParentNode()
 					.orElseThrow(() -> new IllegalStateException("Target statement has no parent block."));
 			parentBlock.getStatements().addAfter(assertStmt, targetCallToConsider);
+			TestCaseAstSanitizer.sanitizeOracleLambdas(assertStmt);
+			TestCaseAstSanitizer.sanitizeOracleEqualityComparisons(assertStmt);
 		} catch (Exception e) {
 			throw e;
 		}
@@ -410,8 +352,11 @@ public class TestCaseInstrumentor {
 			try {
 				Statement assumeStmt = StaticJavaParser
 						.parseStatement("org.junit.Assume.assumeTrue(" + condToAssume + ");");
+				TestCaseAstSanitizer.sanitizeCardinalityCalls(assumeStmt);
 				assumeStmt.setLineComment(comment);
 				insertionPoint.addBefore(assumeStmt, targetStmt);
+				TestCaseAstSanitizer.sanitizeOracleLambdas(assumeStmt);
+				TestCaseAstSanitizer.sanitizeOracleEqualityComparisons(assumeStmt);
 			} catch (Throwable e) {
 				throw e;
 			}
@@ -428,14 +373,12 @@ public class TestCaseInstrumentor {
 		} else if (callExpr.isAssignExpr()) {
 			callExpr = callExpr.asAssignExpr().getValue();
 		}
+		while (callExpr.isCastExpr() || callExpr.isEnclosedExpr()) {
+			callExpr = callExpr.isCastExpr() ? callExpr.asCastExpr().getExpression()
+					: callExpr.asEnclosedExpr().getInner();
+		}
 		if (!callExpr.isMethodCallExpr() && !callExpr.isObjectCreationExpr()) {
-			// Manage case in which the return type is explicitly casted
-			if (callExpr.isCastExpr()) {
-				callExpr = callExpr.asCastExpr().getExpression();
-			}
-			if (!callExpr.isMethodCallExpr() && !callExpr.isObjectCreationExpr()) {
-				throw new RuntimeException("This type of target call is not handled yet: " + callExpr);
-			}
+			throw new RuntimeException("This type of target call is not handled yet: " + callExpr);
 		}
 		if (callExpr.isMethodCallExpr() && callExpr.asMethodCallExpr().getScope().isPresent()) {
 			ret = ret.replace("receiverObjectID", callExpr.asMethodCallExpr().getScope().get().toString());
@@ -460,13 +403,32 @@ public class TestCaseInstrumentor {
 		NodeList<Expression> args = callExpr.isMethodCallExpr() ? callExpr.asMethodCallExpr().getArguments()
 				: callExpr.asObjectCreationExpr().getArguments();
 		for (Expression arg : args) {
-			if (arg.isCastExpr()) {
-				ret = ret.replace("args[" + index + "]", "(" + arg.toString() + ")");
-			} else {
-				ret = ret.replace("args[" + index + "]", /* "((" + type + ") */ arg.toString());
-			}
+			ret = ret.replace("args[" + index + "]", formatArgForOracle(arg));
 			++index;
 		}
 		return ret;
 	}
+
+	/**
+	 * Strips redundant widening wildcard casts (and any synthetic intermediate
+	 * {@code (Object)} cast) when substituting {@code args[i]} into oracle guards
+	 * and assertions, keeping downcasts intact so member calls still compile.
+	 */
+	private static String formatArgForOracle(Expression arg) {
+		Expression current = AstTypeUtils.unwrapEnclosed(arg);
+		if (!current.isCastExpr()) {
+			return arg.toString();
+		}
+
+		CastExpr cast = current.asCastExpr();
+		boolean hasWildcard = !cast.getType().findAll(WildcardType.class).isEmpty();
+		Expression inner = AstTypeUtils.unwrapEnclosedAndObjectCasts(cast.getExpression());
+		if (!inner.isNullLiteralExpr() && AstTypeUtils.isRawSubtypeOf(inner, cast.getType())) {
+			if (hasWildcard || AstTypeUtils.hasOnlyObjectTypeArgsFor(inner, cast.getType())) {
+				return "(" + inner.toString() + ")";
+			}
+		}
+		return "(" + arg.toString() + ")";
+	}
+
 }
