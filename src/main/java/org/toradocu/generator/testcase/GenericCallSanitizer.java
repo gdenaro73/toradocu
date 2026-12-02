@@ -97,48 +97,16 @@ final class GenericCallSanitizer {
 			methodTypeParams.put(tp.getQualifiedName(), tp);
 		}
 
+		Set<Integer> erasedIndices = new HashSet<>();
+		int argCount = call.getArguments().size();
+
 		if (!methodTypeParams.isEmpty()) {
 			Set<String> conflicting = findConflictingTypeParameters(call, decl, methodTypeParams, scopeBindings,
 					Collections.emptySet());
-			if (conflicting.isEmpty()) {
-				return;
-			}
-
-			// Pass 1: erase parameterized-formal args mentioning a conflicting type param,
-			// plus any wildcard-cast args on the failing call.
-			Set<Integer> erasedIndices = new HashSet<>();
-			int argCount = call.getArguments().size();
-			for (int i = 0; i < argCount; i++) {
-				Expression arg = call.getArgument(i);
-				if (AstTypeUtils.isPolyArg(arg)) {
-					continue;
-				}
-				ResolvedType formal = AstTypeUtils.getFormalTypeForArg(decl, i, argCount, arg);
-				if (formal == null) {
-					continue;
-				}
-				String rawQName = AstTypeUtils.getParameterizedFormalRawName(formal);
-				if (rawQName == null) {
-					continue;
-				}
-				if (AstTypeUtils.mentionsAnyTypeVariable(formal, conflicting, 0)
-						|| AstTypeUtils.isWildcardCastArg(arg)) {
-					call.setArgument(i, AstTypeUtils.wrapWithRawCast(arg, rawQName));
-					erasedIndices.add(i);
-				}
-			}
-
-			// Pass 2: if a conflict still remains (e.g., bare T vs R extends Collection<?
-			// super T>),
-			// also erase args whose formal type is a bounded generic type variable or
-			// remaining generic formal.
-			Set<String> remaining = erasedIndices.isEmpty() ? conflicting
-					: findConflictingTypeParameters(call, decl, methodTypeParams, scopeBindings, erasedIndices);
-			if (!remaining.isEmpty()) {
+			if (!conflicting.isEmpty()) {
+				// Pass 1: erase parameterized-formal args mentioning a conflicting type param,
+				// plus any wildcard-cast args on the failing call.
 				for (int i = 0; i < argCount; i++) {
-					if (erasedIndices.contains(i)) {
-						continue;
-					}
 					Expression arg = call.getArgument(i);
 					if (AstTypeUtils.isPolyArg(arg)) {
 						continue;
@@ -147,33 +115,72 @@ final class GenericCallSanitizer {
 					if (formal == null) {
 						continue;
 					}
-					String rawQName = AstTypeUtils.getErasableGenericFormalRawName(formal);
-					if (rawQName != null && (AstTypeUtils.mentionsAnyTypeVariable(formal, remaining, 0)
-							|| AstTypeUtils.isWildcardCastArg(arg))) {
+					String rawQName = AstTypeUtils.getParameterizedFormalRawName(formal);
+					if (rawQName == null) {
+						continue;
+					}
+					if (AstTypeUtils.mentionsAnyTypeVariable(formal, conflicting, 0)
+							|| AstTypeUtils.isWildcardCastArg(arg)) {
 						call.setArgument(i, AstTypeUtils.wrapWithRawCast(arg, rawQName));
 						erasedIndices.add(i);
 					}
 				}
-			}
 
-			if (!erasedIndices.isEmpty()) {
-				ensureErasedReturnTypeCompatible(call, decl);
+				// Pass 2: only erase bare type-variable parameters via their bound if JLS
+				// §18.5.2
+				// unchecked conversion is active on at least one parameterized formal parameter
+				// and the conflict still persists after Pass 1.
+				if (hasRawParameterizedFormalArg(call, decl, erasedIndices)) {
+					Set<String> remainingConflicting = findConflictingTypeParameters(call, decl, methodTypeParams,
+							scopeBindings, erasedIndices);
+					if (!remainingConflicting.isEmpty()) {
+						for (int i = 0; i < argCount; i++) {
+							if (erasedIndices.contains(i)) {
+								continue;
+							}
+							Expression arg = call.getArgument(i);
+							if (AstTypeUtils.isPolyArg(arg)) {
+								continue;
+							}
+							ResolvedType formal = AstTypeUtils.getFormalTypeForArg(decl, i, argCount, arg);
+							if (formal == null
+									|| !AstTypeUtils.mentionsAnyTypeVariable(formal, remainingConflicting, 0)) {
+								continue;
+							}
+							String rawName = AstTypeUtils.getErasableGenericFormalRawName(formal);
+							if (rawName != null) {
+								call.setArgument(i, AstTypeUtils.wrapWithRawCast(arg, rawName));
+								erasedIndices.add(i);
+							}
+						}
+					}
+				}
 			}
-			return;
 		}
 
-		// Non-generic method on a parameterized receiver (e.g.,
-		// collection0.addAll((Collection<?>) other))
+		// Parameterized receiver check (covers both non-generic methods like
+		// collection0.addAll((Collection<?>) other) and generic methods on a
+		// parameterized receiver whose parameter depends only on class type
+		// parameters).
 		if (!scopeBindings.isEmpty()) {
-			boolean modified = false;
-			int argCount = call.getArguments().size();
 			for (int i = 0; i < argCount; i++) {
+				if (erasedIndices.contains(i)) {
+					continue;
+				}
 				Expression arg = call.getArgument(i);
 				if (AstTypeUtils.isPolyArg(arg) || AstTypeUtils.isNullLiteral(arg)) {
 					continue;
 				}
 				ResolvedType formal = AstTypeUtils.getFormalTypeForArg(decl, i, argCount, arg);
 				if (formal == null) {
+					continue;
+				}
+				// Skip formals referencing method type parameters:
+				// isDirectlyAssignableWithScope
+				// only substitutes scopeBindings and would misclassify unresolved method type
+				// vars.
+				if (!methodTypeParams.isEmpty()
+						&& AstTypeUtils.mentionsAnyTypeVariable(formal, methodTypeParams.keySet(), 0)) {
 					continue;
 				}
 				String rawQName = AstTypeUtils.getParameterizedFormalRawName(formal);
@@ -183,12 +190,13 @@ final class GenericCallSanitizer {
 				ResolvedType actual = AstTypeUtils.tryResolveType(arg);
 				if (actual != null && !AstTypeUtils.isDirectlyAssignableWithScope(formal, actual, scopeBindings, 0)) {
 					call.setArgument(i, AstTypeUtils.wrapWithRawCast(arg, rawQName));
-					modified = true;
+					erasedIndices.add(i);
 				}
 			}
-			if (modified) {
-				ensureErasedReturnTypeCompatible(call, decl);
-			}
+		}
+
+		if (!erasedIndices.isEmpty()) {
+			ensureErasedReturnTypeCompatible(call, decl);
 		}
 	}
 
@@ -203,6 +211,9 @@ final class GenericCallSanitizer {
 			ClassOrInterfaceType rawAstType = AstTypeUtils
 					.stripTypeArguments(cast.getType().asClassOrInterfaceType().clone());
 			Expression inner = AstTypeUtils.unwrapEnclosedAndObjectCasts(cast.getExpression());
+			if (AstTypeUtils.isPolyArg(inner)) {
+				continue;
+			}
 			if (inner.isNullLiteralExpr()) {
 				call.setArgument(i, new CastExpr(rawAstType, inner.clone()));
 			} else {
@@ -241,6 +252,10 @@ final class GenericCallSanitizer {
 			ResolvedType actual = AstTypeUtils.tryResolveType(arg);
 			if (actual == null) {
 				continue;
+			}
+			while (formal.isArray() && actual.isArray()) {
+				formal = formal.asArrayType().getComponentType();
+				actual = actual.asArrayType().getComponentType();
 			}
 			collectParamConstraints(formal, actual, ConstraintVariance.COVARIANT, methodTypeParams, scopeBindings,
 					lowerBounds, upperBounds, directlyFailed, captureCounter, 0);
@@ -299,10 +314,25 @@ final class GenericCallSanitizer {
 		if (boundType.isReferenceType()) {
 			ResolvedReferenceType boundRef = boundType.asReferenceType();
 			if (low.type.isReferenceType()) {
-				ResolvedReferenceType matching = AstTypeUtils.findMatchingAncestor(low.type.asReferenceType(),
-						boundRef.getQualifiedName());
+				String bq = boundRef.getQualifiedName();
+				ResolvedReferenceType matching = AstTypeUtils.findMatchingAncestor(low.type.asReferenceType(), bq);
 				if (matching == null) {
-					directlyFailed.add(tpName);
+					// JavaParser's getAllAncestors() can omit implicit Enum/Comparable/Serializable
+					// ancestors on enum types; fall back to AstTypeUtils.isSubtypeCompatible.
+					if (("java.lang.Enum".equals(bq) || "java.lang.Comparable".equals(bq)
+							|| "java.io.Serializable".equals(bq))
+							&& AstTypeUtils.isSubtypeCompatible(low.type, boundRef)) {
+						if (("java.lang.Comparable".equals(bq) || "java.lang.Enum".equals(bq)) && !boundRef.isRawType()
+								&& boundRef.getTypeParametersMap().size() == 1) {
+							ResolvedType fArg = boundRef.getTypeParametersMap().get(0).b;
+							ConstraintVariance argVariance = fArg.isWildcard() ? ConstraintVariance.COVARIANT
+									: ConstraintVariance.INVARIANT;
+							collectParamConstraints(fArg, low.type, argVariance, methodTypeParams, scopeBindings,
+									lowerBounds, upperBounds, directlyFailed, captureCounter, 1);
+						}
+					} else {
+						directlyFailed.add(tpName);
+					}
 				} else if (!matching.isRawType() && !boundRef.isRawType()) {
 					collectReferenceTypeArgConstraints(boundRef, matching, methodTypeParams, scopeBindings, lowerBounds,
 							upperBounds, directlyFailed, captureCounter, 0);
@@ -466,17 +496,28 @@ final class GenericCallSanitizer {
 	/**
 	 * When raw-casting an argument triggers unchecked conversion (JLS 18.5.2), the
 	 * call's return type erases (e.g., {@code R extends Collection<? super O>}
-	 * erases to {@code Collection}). If the call initializes or assigns to a
-	 * narrower type (e.g., {@code ArrayList<Foo>}), bridge it with an explicit
-	 * cast.
+	 * erases to {@code Collection}, {@code T[]} erases to {@code Object[]}). If the
+	 * call initializes or assigns to a narrower type (e.g., {@code ArrayList<Foo>}
+	 * or {@code String[]}), bridge it with an explicit cast.
 	 */
 	private static void ensureErasedReturnTypeCompatible(MethodCallExpr call, ResolvedMethodDeclaration decl) {
 		ResolvedType ret = decl.getReturnType();
 		if (ret.isVoid() || ret.isPrimitive()) {
 			return;
 		}
-		String erasedRetQName = AstTypeUtils.getErasedReturnQualifiedName(ret);
-		if (erasedRetQName == null) {
+
+		int retDims = 0;
+		ResolvedType retBase = ret;
+		while (retBase.isArray()) {
+			retDims++;
+			retBase = retBase.asArrayType().getComponentType();
+		}
+		if (retDims > 0 && retBase.isPrimitive()) {
+			return;
+		}
+
+		String erasedBaseQName = AstTypeUtils.getErasedReturnQualifiedName(retBase);
+		if (erasedBaseQName == null) {
 			return;
 		}
 
@@ -511,27 +552,104 @@ final class GenericCallSanitizer {
 			}
 		}
 
-		if (targetAstType == null || targetAstType.isPrimitiveType() || AstTypeUtils.isObjectType(targetAstType)) {
+		if (targetAstType == null || targetAstType.isPrimitiveType() || targetAstType.isVarType()
+				|| AstTypeUtils.isObjectType(targetAstType)) {
 			return;
 		}
-		if (targetResolved != null && targetResolved.isReferenceType()) {
-			String targetQName = targetResolved.asReferenceType().getQualifiedName();
-			if (erasedRetQName.equals(targetQName) || "java.lang.Object".equals(targetQName)) {
-				return;
-			}
-			// Check if the erased return type is already a raw subtype of targetQName
-			ResolvedType erasedRef = ret.isReferenceType() ? ret
-					: (ret.isTypeVariable() && !ret.asTypeVariable().asTypeParameter().getBounds().isEmpty()
-							? ret.asTypeVariable().asTypeParameter().getBounds().get(0).getType()
-							: null);
-			if (erasedRef != null && erasedRef.isReferenceType()
-					&& AstTypeUtils.findMatchingAncestor(erasedRef.asReferenceType(), targetQName) != null) {
-				return;
-			}
+		if (targetResolved != null
+				&& isErasedReturnDirectlyAssignable(retBase, retDims, erasedBaseQName, targetResolved)) {
+			return;
 		}
 
 		CastExpr bridged = new CastExpr(targetAstType.clone(),
 				new CastExpr(StaticJavaParser.parseType("Object"), call.clone()));
 		call.replace(bridged);
+	}
+
+	private static boolean isErasedReturnDirectlyAssignable(ResolvedType retBase, int retDims, String erasedBaseQName,
+			ResolvedType targetResolved) {
+		if (retDims == 0) {
+			if (!targetResolved.isReferenceType()) {
+				return false;
+			}
+			String targetQName = targetResolved.asReferenceType().getQualifiedName();
+			if (erasedBaseQName.equals(targetQName) || "java.lang.Object".equals(targetQName)) {
+				return true;
+			}
+			ResolvedType erasedRef = getErasedReferenceType(retBase);
+			return erasedRef != null && erasedRef.isReferenceType()
+					&& AstTypeUtils.findMatchingAncestor(erasedRef.asReferenceType(), targetQName) != null;
+		}
+
+		if (targetResolved.isReferenceType()) {
+			String targetQName = targetResolved.asReferenceType().getQualifiedName();
+			return "java.lang.Object".equals(targetQName) || "java.lang.Cloneable".equals(targetQName)
+					|| "java.io.Serializable".equals(targetQName);
+		}
+		if (!targetResolved.isArray()) {
+			return false;
+		}
+
+		int targetDims = 0;
+		ResolvedType targetBase = targetResolved;
+		while (targetBase.isArray()) {
+			targetDims++;
+			targetBase = targetBase.asArrayType().getComponentType();
+		}
+		if (!targetBase.isReferenceType()) {
+			return false;
+		}
+
+		ResolvedReferenceType targetBaseRef = targetBase.asReferenceType();
+		String targetBaseQName = targetBaseRef.getQualifiedName();
+		if (targetDims < retDims) {
+			return "java.lang.Object".equals(targetBaseQName) || "java.lang.Cloneable".equals(targetBaseQName)
+					|| "java.io.Serializable".equals(targetBaseQName);
+		}
+		if (targetDims > retDims) {
+			return false;
+		}
+
+		// Unchecked conversion does not apply to arrays (e.g., List[] is not assignable
+		// to List<String>[] without an explicit cast).
+		if (!targetBaseRef.isRawType() && !targetBaseRef.getTypeParametersMap().isEmpty()) {
+			return false;
+		}
+		if (erasedBaseQName.equals(targetBaseQName) || "java.lang.Object".equals(targetBaseQName)) {
+			return true;
+		}
+		ResolvedType erasedRef = getErasedReferenceType(retBase);
+		return erasedRef != null && erasedRef.isReferenceType()
+				&& AstTypeUtils.findMatchingAncestor(erasedRef.asReferenceType(), targetBaseQName) != null;
+	}
+
+	private static ResolvedType getErasedReferenceType(ResolvedType retBase) {
+		if (retBase.isReferenceType()) {
+			return retBase;
+		}
+		if (retBase.isTypeVariable() && !retBase.asTypeVariable().asTypeParameter().getBounds().isEmpty()) {
+			return retBase.asTypeVariable().asTypeParameter().getBounds().get(0).getType();
+		}
+		return null;
+	}
+
+	private static boolean hasRawParameterizedFormalArg(MethodCallExpr call, ResolvedMethodDeclaration decl,
+			Set<Integer> erasedIndices) {
+		int argCount = call.getArguments().size();
+		for (int i = 0; i < argCount; i++) {
+			Expression arg = call.getArgument(i);
+			ResolvedType formal = AstTypeUtils.getFormalTypeForArg(decl, i, argCount, arg);
+			if (formal == null || AstTypeUtils.getParameterizedFormalRawName(formal) == null) {
+				continue;
+			}
+			if (erasedIndices.contains(i)) {
+				return true;
+			}
+			ResolvedType actual = AstTypeUtils.tryResolveType(arg);
+			if (actual != null && actual.isReferenceType() && actual.asReferenceType().isRawType()) {
+				return true;
+			}
+		}
+		return false;
 	}
 }
